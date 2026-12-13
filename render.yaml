@@ -1,0 +1,7 @@
+services:
+  - type: web
+    name: slidejoin
+    runtime: docker
+    rootDir: Extra Projects/PDF+PPT merger
+    dockerfilePath: ./Dockerfile
+    dockerContext: .

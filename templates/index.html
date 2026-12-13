@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>SlideJoin | PowerPoint Merger</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+    <main class="shell">
+        <header class="topbar">
+            <a class="brand" href="/" aria-label="SlideJoin home">
+                <span class="brand-mark">SJ</span>
+                <span>SlideJoin</span>
+            </a>
+            <span id="formatNote" class="format-note">PPT + PPTX</span>
+        </header>
+
+        <section class="intro">
+            <p class="eyebrow">Document utility</p>
+            <h1>Bring every file<br><em>into one room.</em></h1>
+            <p class="subtitle">Choose a format, arrange your files, and download one clean merged document.</p>
+        </section>
+
+        <section class="workspace" aria-label="Presentation merger">
+            <div class="mode-switch" role="tablist" aria-label="Merge format">
+                <button class="mode-button is-active" type="button" data-mode="powerpoint" role="tab" aria-selected="true">PowerPoint</button>
+                <button class="mode-button" type="button" data-mode="pdf" role="tab" aria-selected="false">PDF</button>
+            </div>
+            <div id="dropZone" class="drop-zone" tabindex="0" role="button" aria-label="Choose PowerPoint files">
+                <input id="fileInput" type="file" accept=".ppt,.pptx" multiple hidden>
+                <div class="drop-icon" aria-hidden="true">+</div>
+                <h2>Drop files here</h2>
+                <p>or <button id="browseButton" class="inline-button" type="button">browse your computer</button></p>
+                <span id="fileHint" class="file-hint">PowerPoint 97–2003 and modern PowerPoint files</span>
+            </div>
+
+            <div id="filePanel" class="file-panel" hidden>
+                <div class="panel-heading">
+                    <div>
+                        <p class="eyebrow">Merge order</p>
+                        <h2>Your presentation sequence</h2>
+                    </div>
+                    <div class="panel-actions">
+                        <button id="reverseButton" class="text-button" type="button" aria-label="Reverse the complete file order">Reverse order</button>
+                        <button id="clearButton" class="text-button" type="button">Clear all</button>
+                    </div>
+                </div>
+                <p id="fileHelper" class="helper">Drag a file to change its position, or reverse the complete sequence.</p>
+                <ol id="fileList" class="file-list"></ol>
+                <label id="dedupeOption" class="dedupe-option">
+                    <input id="deduplicate" type="checkbox">
+                    <span>Skip likely duplicate slides</span>
+                </label>
+                <button id="mergeButton" class="merge-button" type="button">
+                    <span id="mergeLabel">Merge presentations</span>
+                    <span aria-hidden="true">&#8594;</span>
+                </button>
+            </div>
+
+            <p id="status" class="status" role="status" aria-live="polite"></p>
+        </section>
+
+        <footer>
+            <span>Files are uploaded for server-side processing and removed afterward.</span>
+            <span class="footer-rule"></span>
+            <span id="outputNote">Output: merged.pptx</span>
+        </footer>
+    </main>
+    <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
