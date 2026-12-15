@@ -8,6 +8,8 @@ services:
     envVars:
       - key: SLIDEJOIN_USERNAME
         value: slidejoin
+      - key: SLIDEJOIN_REQUIRE_AUTH
+        value: "true"
       - key: SLIDEJOIN_PASSWORD
         generateValue: true
       - key: TRUST_PROXY_HEADERS

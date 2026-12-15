@@ -1,4 +1,5 @@
 python-pptx>=0.6.21
+lxml>=5.2.0
 pywin32>=306; platform_system == "Windows"
 Flask>=3.0.0
 pypdf>=5.0.0

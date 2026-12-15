@@ -15,7 +15,7 @@ SlideJoin is a small Flask app for merging PowerPoint presentations and PDFs. It
 
 ```powershell
 cd "c:\Sujith\Extra Projects\PDF+PPT merger"
-python -m pip install -r requirements.txt
+python -m pip install -r requirements.lock.txt
 python app.py
 ```
 
@@ -29,15 +29,17 @@ The local Flask server is single-threaded and runs with debug mode disabled. To 
 python -m unittest discover -s tests -v
 ```
 
-Current tests cover reordered slide relationships, internal slide links, unique master/layout IDs, unused-master removal, mixed-size slide scaling, omitted speaker-note relationships, LibreOffice legacy conversion output and shared timeout budgets, deduplication reports, preservation of source layouts/masters and pictures, PDF output, malformed PPTX rejection, authentication, rate limiting, encrypted PDF rejection, and single-merge concurrency behavior.
+Current tests cover reordered slide relationships, internal slide links, markup-compatibility prefixes, unique master/layout IDs, sharing identical master/layout graphs, unused-master removal, mixed-size slide scaling including inherited placeholders and grouped/table/chart text metrics, speaker-note retention, LibreOffice legacy conversion output and shared timeout budgets, deduplication reports, preservation of source layouts/masters and pictures, PDF output, malformed PPTX rejection, fail-closed authentication, rate limiting, encrypted PDF rejection, and single-merge concurrency behavior. GitHub Actions runs the suite on Windows and Linux with Python 3.13.
+
+The checked-in `requirements.lock.txt` pins the resolved dependency set for reproducible installs; `requirements.txt` records the supported direct-dependency ranges. Regenerate the cross-platform lock after changing direct dependencies with `uv pip compile --universal --generate-hashes --output-file requirements.lock.txt requirements.txt`.
 
 ## Deployment
 
-The project includes a Dockerfile and Render blueprint. The Docker image installs LibreOffice Impress and runs as a non-root account. Gunicorn is configured for one synchronous worker, a single merge slot, a 300-second worker timeout, and a 30-second graceful shutdown timeout. Legacy `.ppt` conversion is limited to 120 seconds per file and 180 seconds total per merge; timed-out converter process groups are terminated on POSIX hosts. The `Procfile` is for buildpack-style deployments; the Render blueprint uses Docker, so the launch definitions are alternatives.
+The project includes a Dockerfile and Render blueprint. The Docker image installs LibreOffice Impress and runs as a non-root account. Docker and the Procfile share `gunicorn.conf.py`: one `gthread` worker preserves the process-local single merge slot, while `SLIDEJOIN_GUNICORN_THREADS`, `SLIDEJOIN_GUNICORN_TIMEOUT`, and `SLIDEJOIN_GUNICORN_GRACEFUL_TIMEOUT` configure the request threads and shutdown limits. Legacy `.ppt` conversion is limited to 120 seconds per file and 180 seconds total per merge; timed-out converter process trees are terminated on POSIX process groups and Windows Job Objects. The `Procfile` is for buildpack-style deployments; the Render blueprint uses Docker, so the launch definitions are alternatives.
 
 The Render blueprint is at the repository root, so its Dockerfile and build context use the repository root directly.
 
-Render is configured with HTTP Basic authentication using an automatically generated password, and trusts one forwarded proxy hop for client IP reporting. The app rate-limits merges to 5 requests per client and 30 total requests per minute, in addition to allowing only one merge at a time. Retrieve the generated `SLIDEJOIN_PASSWORD` from the Render service environment settings and share it only with intended users. Set `SLIDEJOIN_USERNAME` and `SLIDEJOIN_PASSWORD` on other deployments as well; when no password is configured, local development remains unauthenticated. Configure `TRUST_PROXY_HEADERS=true` only when the app is behind exactly one trusted proxy.
+Render is configured with HTTP Basic authentication using an automatically generated password, and trusts one forwarded proxy hop for client IP reporting. The app rate-limits merges to 5 requests per client and 30 total requests per minute, in addition to allowing only one merge at a time. Retrieve the generated `SLIDEJOIN_PASSWORD` from the Render service environment settings and share it only with intended users. Docker and Procfile deployments set `SLIDEJOIN_REQUIRE_AUTH=true` and fail startup if `SLIDEJOIN_PASSWORD` is missing. Direct local development with `python app.py` remains unauthenticated unless a password is configured. Configure `TRUST_PROXY_HEADERS=true` only when the app is behind exactly one trusted proxy.
 
 The app accepts up to 100 MB per request and 80 files. Each PPTX is capped at 300 MB expanded, each archive entry at 100 MB, each XML package part at 25 MB, and combined PowerPoint XML at 100 MB. Combined expanded inputs are capped at 500 MB; PDFs are capped at 2,500 pages each and 10,000 pages per merge. The output is streamed from disk; temporary files and the merge slot are released when the stream completes or is closed. Host-level CPU and memory limits cannot be imposed by a Docker image or Render blueprint field; Render's selected service plan provides those resource limits. For a local Docker run, pass runtime limits such as `--cpus=1 --memory=512m`. These controls reduce accidental or malicious resource exhaustion; they are not a substitute for network isolation or sandboxing untrusted document conversion.
 
@@ -46,9 +48,9 @@ The app accepts up to 100 MB per request and 80 files. Each PPTX is capped at 30
 - `.ppt` conversion requires PowerPoint or LibreOffice. `.pptx` merging does not require either converter.
 - The merged output is `.pptx`; it does not preserve VBA macros. Macro-enabled files need a separate, explicit macro-aware workflow and should not be treated as ordinary `.pptx`.
 - PDF merging rejects encrypted or unreadable files.
-- Speaker notes are currently omitted; their slide relationships are removed from the merged package so they do not point to missing parts.
-- Output page size is based on the first presentation. Other slides are proportionally scaled and centered to fit that canvas without cropping.
-- The package merger clones each slide's relationship graph and its layouts, masters, and themes. Automated tests currently cover basic image and layout/master cases, not every PowerPoint feature. Video/audio playback, SmartArt, OLE/ActiveX, charts with embedded workbooks, comments, and PowerPoint repair behavior still need a varied real-file test corpus before claiming full fidelity.
+- Speaker notes are retained and their notes-slide relationships are rewritten to the corresponding merged slide.
+- Output page size is based on the first presentation. Other slides are proportionally scaled and centered to fit that canvas without cropping. Slide geometry, inherited layout/master placeholders, table dimensions, chart/group text, font sizes, line spacing, text insets, tabs, and line widths are scaled as well. XML serialization preserves source namespace prefixes used in markup-compatibility attributes.
+- The package merger copies each slide's relationship graph and shares layout/master graphs only when their package content and relationship graph match exactly. Automated tests cover images, notes, and basic layout/master cases, not every PowerPoint feature. Video/audio playback, SmartArt, OLE/ActiveX, charts with embedded workbooks, comments, and cross-version PowerPoint repair behavior still need a varied real-file test corpus before claiming full fidelity.
 - Deduplication is opt-in. Its fingerprint compares shape types and geometry, text, table contents, images, and basic chart series values. It cannot prove visual equivalence for all Office object types. When duplicates are skipped, the browser reports the source file and slide number (up to 200 entries).
 - The merge endpoint is designed for modest private use. Public hosting should add platform-level CPU/memory constraints and rate limiting, and run untrusted document conversion in a restricted environment.
 
@@ -74,5 +76,3 @@ This section records the development history from the initial Python merger thro
 1. Build a test corpus containing reordered/deleted slides, custom masters/themes, video/audio, chart workbooks, SmartArt, OLE objects, speaker notes, and mixed slide sizes; validate outputs in PowerPoint and LibreOffice.
 2. Add an end-to-end file-integrity check for every internal OPC relationship and verify package content-type coverage before download.
 3. Add a sandboxed conversion worker with no network access for public deployments, and select/monitor an appropriate host resource plan for CPU and memory limits.
-4. Pin dependencies with a lock file, add CI, and use a production test matrix for supported Python/LibreOffice versions.
-5. Decide whether to preserve speaker notes, support slide scaling, and offer macro-aware output. These need explicit product decisions because each changes fidelity and security tradeoffs.

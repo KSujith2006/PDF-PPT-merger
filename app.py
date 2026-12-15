@@ -42,6 +42,7 @@ MAX_RATE_LIMIT_CLIENTS = 4096
 MAX_DEDUPE_REPORT_ENTRIES = 200
 AUTH_USERNAME = os.environ.get("SLIDEJOIN_USERNAME", "slidejoin")
 AUTH_PASSWORD = os.environ.get("SLIDEJOIN_PASSWORD", "")
+AUTH_REQUIRED = os.environ.get("SLIDEJOIN_REQUIRE_AUTH", "").lower() == "true"
 RATE_LIMIT_LOCK = threading.Lock()
 MERGE_ATTEMPTS = {}
 GLOBAL_MERGE_ATTEMPTS = deque()
@@ -49,6 +50,14 @@ MERGE_LOCK = threading.Lock()
 OLE_SIGNATURE = bytes.fromhex("D0CF11E0A1B11AE1")
 if os.environ.get("TRUST_PROXY_HEADERS", "").lower() == "true":
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
+
+
+def validate_auth_configuration(auth_required, password):
+    if auth_required and not password:
+        raise RuntimeError("SLIDEJOIN_PASSWORD must be set when SLIDEJOIN_REQUIRE_AUTH is enabled.")
+
+
+validate_auth_configuration(AUTH_REQUIRED, AUTH_PASSWORD)
 
 
 def rate_limit_retry_after(client_address):
@@ -90,8 +99,14 @@ def enforce_access_and_rate_limits():
         authorization = request.authorization
         if (
             authorization is None
-            or not hmac.compare_digest(authorization.username or "", AUTH_USERNAME)
-            or not hmac.compare_digest(authorization.password or "", AUTH_PASSWORD)
+            or not hmac.compare_digest(
+                (authorization.username or "").encode("utf-8"),
+                AUTH_USERNAME.encode("utf-8"),
+            )
+            or not hmac.compare_digest(
+                (authorization.password or "").encode("utf-8"),
+                AUTH_PASSWORD.encode("utf-8"),
+            )
         ):
             return Response(
                 "Authentication required.",

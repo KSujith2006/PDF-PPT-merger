@@ -18,6 +18,7 @@ import zipfile
 import xml.etree.ElementTree as ET
 from urllib.parse import quote, unquote
 
+from lxml import etree as LET
 from pptx import Presentation
 from pypdf import PdfWriter
 
@@ -36,79 +37,124 @@ ET.register_namespace("a", A_NS)
 
 def _run_conversion_process(command, timeout):
     """Run a converter in its own process group so timeouts also stop its children."""
-    if os.name != "posix":
-        return subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-
     process = subprocess.Popen(
         command,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        start_new_session=True,
+        start_new_session=os.name == "posix",
     )
+    job = None
+    win32job = None
+    if os.name == "nt":
+        try:
+            import win32job
+
+            job = win32job.CreateJobObject(None, "")
+            job_info = win32job.QueryInformationJobObject(
+                job, win32job.JobObjectExtendedLimitInformation
+            )
+            job_info["BasicLimitInformation"]["LimitFlags"] |= (
+                win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            )
+            win32job.SetInformationJobObject(
+                job, win32job.JobObjectExtendedLimitInformation, job_info
+            )
+            win32job.AssignProcessToJobObject(job, process._handle)
+        except Exception:
+            process.kill()
+            process.communicate()
+            if job is not None:
+                import win32api
+
+                win32api.CloseHandle(job)
+            raise
+
     try:
         stdout, stderr = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired as error:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        if os.name == "posix":
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        elif job is not None:
+            win32job.TerminateJobObject(job, 1)
+        else:
+            process.kill()
         process.communicate()
         raise subprocess.TimeoutExpired(command, timeout) from error
+    finally:
+        if job is not None:
+            import win32api
+
+            win32api.CloseHandle(job)
     return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
-def _scale_slide_xml(slide_xml, scale, offset_x, offset_y):
-    """Fit top-level slide shapes to the output canvas, preserving proportions."""
-    root = ET.fromstring(slide_xml)
+def _parse_xml_preserving_prefixes(xml_data):
+    parser = LET.XMLParser(resolve_entities=False, no_network=True)
+    return LET.fromstring(xml_data, parser=parser)
+
+
+def _scale_xml_part(xml_data, scale, offset_x=0, offset_y=0):
+    """Scale presentation geometry and typographic dimensions without renaming prefixes."""
+    if scale == 1 and offset_x == 0 and offset_y == 0:
+        return xml_data
+
+    root = _parse_xml_preserving_prefixes(xml_data)
     shape_tree = root.find(f".//{{{P_NS}}}spTree")
-    if shape_tree is None:
-        raise ValueError("A slide is missing its shape tree.")
+    if shape_tree is not None:
+        for shape in shape_tree:
+            if shape.tag == f"{{{P_NS}}}grpSp":
+                transform = shape.find(f"./{{{P_NS}}}grpSpPr/{{{A_NS}}}xfrm")
+            elif shape.tag == f"{{{P_NS}}}graphicFrame":
+                transform = shape.find(f"./{{{P_NS}}}xfrm")
+            elif shape.tag in {
+                f"{{{P_NS}}}sp",
+                f"{{{P_NS}}}pic",
+                f"{{{P_NS}}}cxnSp",
+            }:
+                transform = shape.find(f"./{{{P_NS}}}spPr/{{{A_NS}}}xfrm")
+            else:
+                continue
 
-    for shape in shape_tree:
-        if shape.tag == f"{{{P_NS}}}grpSp":
-            transform = shape.find(f"./{{{P_NS}}}grpSpPr/{{{A_NS}}}xfrm")
-        elif shape.tag == f"{{{P_NS}}}graphicFrame":
-            transform = shape.find(f"./{{{P_NS}}}xfrm")
-        elif shape.tag in {
-            f"{{{P_NS}}}sp",
-            f"{{{P_NS}}}pic",
-            f"{{{P_NS}}}cxnSp",
-        }:
-            transform = shape.find(f"./{{{P_NS}}}spPr/{{{A_NS}}}xfrm")
-        else:
-            continue
+            if transform is None:
+                continue
+            offset = transform.find(f"{{{A_NS}}}off")
+            extent = transform.find(f"{{{A_NS}}}ext")
+            if offset is not None:
+                offset.set("x", str(round(int(offset.get("x", "0")) * scale + offset_x)))
+                offset.set("y", str(round(int(offset.get("y", "0")) * scale + offset_y)))
+            if extent is not None:
+                extent.set("cx", str(max(1, round(int(extent.get("cx", "0")) * scale))))
+                extent.set("cy", str(max(1, round(int(extent.get("cy", "0")) * scale))))
 
-        if transform is None:
-            continue
-        offset = transform.find(f"{{{A_NS}}}off")
-        extent = transform.find(f"{{{A_NS}}}ext")
-        if offset is None or extent is None:
-            continue
+    scaled_attributes = {
+        f"{{{A_NS}}}bodyPr": ("lIns", "rIns", "tIns", "bIns"),
+        f"{{{A_NS}}}tcPr": ("marL", "marR", "marT", "marB"),
+        f"{{{A_NS}}}tab": ("pos",),
+        f"{{{A_NS}}}spcPts": ("val",),
+        f"{{{A_NS}}}buSzPts": ("val",),
+        f"{{{A_NS}}}ln": ("w",),
+        f"{{{A_NS}}}effectExtent": ("l", "t", "r", "b"),
+        f"{{{A_NS}}}gridCol": ("w",),
+        f"{{{A_NS}}}tr": ("h",),
+    }
+    scaled_font_elements = {
+        f"{{{A_NS}}}rPr",
+        f"{{{A_NS}}}defRPr",
+        f"{{{A_NS}}}endParaRPr",
+    }
+    for element in root.iter():
+        if element.tag in scaled_font_elements and element.get("sz") is not None:
+            element.set("sz", str(max(1, round(int(element.get("sz")) * scale))))
+        for attribute in scaled_attributes.get(element.tag, ()):
+            value = element.get(attribute)
+            if value is not None:
+                element.set(attribute, str(round(int(value) * scale)))
 
-        offset.set("x", str(round(int(offset.get("x", "0")) * scale + offset_x)))
-        offset.set("y", str(round(int(offset.get("y", "0")) * scale + offset_y)))
-        extent.set("cx", str(max(1, round(int(extent.get("cx", "0")) * scale))))
-        extent.set("cy", str(max(1, round(int(extent.get("cy", "0")) * scale))))
-
-        if shape.tag != f"{{{P_NS}}}grpSp":
-            for element in shape.iter():
-                if element.tag in {
-                    f"{{{A_NS}}}rPr",
-                    f"{{{A_NS}}}defRPr",
-                    f"{{{A_NS}}}endParaRPr",
-                } and element.get("sz") is not None:
-                    element.set("sz", str(max(1, round(int(element.get("sz")) * scale))))
-                elif element.tag == f"{{{A_NS}}}ln" and element.get("w") is not None:
-                    element.set("w", str(max(1, round(int(element.get("w")) * scale))))
-
-    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    return LET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
 def slide_fingerprint(slide):
@@ -185,8 +231,11 @@ class PptxPackageMerger:
         self.source_names = {}
         self.source_types = {}
         self.master_parts = set()
+        self.shared_part_destinations = {}
+        self.part_graph_fingerprints = {}
         self.source_slide_targets = {}
         self.slide_transforms = {}
+        self.source_transforms = {}
 
     def _source_metadata(self, source_path, archive):
         key = str(Path(source_path).resolve())
@@ -246,6 +295,114 @@ class PptxPackageMerger:
             suffix += 1
         return candidate
 
+    def _part_graph_fingerprint(self, source_key, source_part, archive):
+        cache_key = (source_key, source_part)
+        if cache_key in self.part_graph_fingerprints:
+            return self.part_graph_fingerprints[cache_key]
+
+        source_names = self.source_names[source_key]
+        source_types = self.source_types[source_key]
+        nodes = {}
+
+        def content_type(part_name):
+            override = next(
+                (
+                    node.get("ContentType")
+                    for node in source_types.findall(f"{{{CT_NS}}}Override")
+                    if node.get("PartName") == "/" + part_name
+                ),
+                None,
+            )
+            if override is not None:
+                return override
+            extension = posixpath.splitext(part_name)[1].lstrip(".").lower()
+            default = next(
+                (
+                    node.get("ContentType")
+                    for node in source_types.findall(f"{{{CT_NS}}}Default")
+                    if node.get("Extension", "").lower() == extension
+                ),
+                None,
+            )
+            return default
+
+        def collect(part_name):
+            if part_name in nodes:
+                return
+            if part_name not in source_names:
+                raise ValueError(f"Missing related PowerPoint package part: {part_name}")
+            part_data = archive.read(part_name)
+            nodes[part_name] = {
+                "content": hashlib.sha256(part_data).hexdigest(),
+                "content_type": content_type(part_name),
+                "relationships": [],
+            }
+            rels_name = self._rels_name(part_name)
+            if rels_name not in source_names:
+                return
+            relationships = ET.fromstring(archive.read(rels_name))
+            for relationship in relationships.findall(f"{{{REL_NS}}}Relationship"):
+                relationship_mode = relationship.get("TargetMode", "Internal")
+                if relationship_mode == "External":
+                    target = relationship.get("Target", "")
+                else:
+                    target = self._resolve_target(
+                        part_name, relationship.get("Target", "")
+                    )
+                    collect(target)
+                nodes[part_name]["relationships"].append(
+                    (
+                        relationship.get("Id", ""),
+                        relationship.get("Type", ""),
+                        relationship_mode,
+                        target,
+                    )
+                )
+
+        collect(source_part)
+        labels = {
+            part_name: hashlib.sha256(
+                json.dumps(
+                    [node["content_type"], node["content"]],
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()
+            for part_name, node in nodes.items()
+        }
+        for _ in range(len(nodes) + 1):
+            labels = {
+                part_name: hashlib.sha256(
+                    json.dumps(
+                        [
+                            node["content_type"],
+                            node["content"],
+                            sorted(
+                                (
+                                    relationship_id,
+                                    relationship_type,
+                                    relationship_mode,
+                                    target
+                                    if relationship_mode == "External"
+                                    else labels[target],
+                                )
+                                for (
+                                    relationship_id,
+                                    relationship_type,
+                                    relationship_mode,
+                                    target,
+                                ) in node["relationships"]
+                            ),
+                        ],
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                ).hexdigest()
+                for part_name, node in nodes.items()
+            }
+
+        fingerprint = labels[source_part]
+        self.part_graph_fingerprints[cache_key] = fingerprint
+        return fingerprint
+
     def _clone_part(self, source_path, source_part, archive):
         source_key = self._source_metadata(source_path, archive)
         mapping = self.source_part_maps[source_key]
@@ -254,9 +411,26 @@ class PptxPackageMerger:
         if source_part not in self.source_names[source_key]:
             raise ValueError(f"Missing related PowerPoint package part: {source_part}")
 
+        transform = self.source_transforms.get(source_key)
+        shareable = source_part.startswith(
+            ("ppt/slideMasters/", "ppt/slideLayouts/")
+        ) and source_part.endswith(".xml")
+        shared_key = None
+        if shareable:
+            shared_key = (
+                self._part_graph_fingerprint(source_key, source_part, archive),
+                transform,
+            )
+            existing_part = self.shared_part_destinations.get(shared_key)
+            if existing_part is not None:
+                mapping[source_part] = existing_part
+                return existing_part
+
         destination_part = self._unique_part_name(source_key, source_part)
         mapping[source_part] = destination_part
         self.copied_parts[destination_part] = (source_key, source_part)
+        if shared_key is not None:
+            self.shared_part_destinations[shared_key] = destination_part
         self._copy_content_type(source_key, source_part, destination_part)
         if source_part.startswith("ppt/slideMasters/") and source_part.endswith(".xml"):
             self.master_parts.add(destination_part)
@@ -276,18 +450,31 @@ class PptxPackageMerger:
             self.overrides[self._rels_name(destination_part)] = ET.tostring(
                 rels_root, encoding="utf-8", xml_declaration=True
             )
+        if transform and source_part.endswith(".xml") and source_part.startswith(
+            (
+                "ppt/slideLayouts/",
+                "ppt/slideMasters/",
+                "ppt/charts/",
+                "ppt/diagrams/drawing",
+            )
+        ):
+            scale, offset_x, offset_y = transform
+            self.overrides[destination_part] = _scale_xml_part(
+                archive.read(source_part),
+                scale,
+                offset_x,
+                offset_y,
+            )
         return destination_part
 
     def add_slide(self, source_path, source_part, destination_part, source_index, archive):
         source_key = self._source_metadata(source_path, archive)
         if source_part not in self.source_names[source_key]:
             raise ValueError(f"Missing source slide part: {source_part}")
+        self.source_part_maps[source_key][source_part] = destination_part
         relationships_name = self._rels_name(source_part)
         relationships_root = ET.fromstring(archive.read(relationships_name))
         for relation in list(relationships_root.findall(f"{{{REL_NS}}}Relationship")):
-            if relation.get("Type", "").endswith("/notesSlide"):
-                relationships_root.remove(relation)
-                continue
             if relation.get("TargetMode") == "External":
                 continue
             related_part = self._resolve_target(source_part, relation.get("Target", ""))
@@ -301,12 +488,14 @@ class PptxPackageMerger:
                 )
                 continue
             copied_part = self._clone_part(source_path, related_part, archive)
+            if relation.get("Type", "").endswith("/notesSlide"):
+                self.source_part_maps[source_key].pop(related_part, None)
             relation.set(
                 "Target",
                 quote(posixpath.relpath(copied_part, posixpath.dirname(destination_part)), safe="/._-"),
             )
         scale, offset_x, offset_y = self.slide_transforms[(source_index, source_part)]
-        self.overrides[destination_part] = _scale_slide_xml(
+        self.overrides[destination_part] = _scale_xml_part(
             archive.read(source_part),
             scale,
             offset_x,
@@ -361,8 +550,11 @@ class PptxPackageMerger:
         next_rel_id = 1
         for master_part in sorted(self.master_parts):
             source_key, source_part = self.copied_parts[master_part]
-            with zipfile.ZipFile(source_key, "r") as source_archive:
-                master_xml = ET.fromstring(source_archive.read(source_part))
+            master_data = self.overrides.get(master_part)
+            if master_data is None:
+                with zipfile.ZipFile(source_key, "r") as source_archive:
+                    master_data = source_archive.read(source_part)
+            master_xml = _parse_xml_preserving_prefixes(master_data)
             layout_list = master_xml.find(f"{{{P_NS}}}sldLayoutIdLst")
             if layout_list is not None:
                 for layout_id in layout_list.findall(f"{{{P_NS}}}sldLayoutId"):
@@ -371,7 +563,7 @@ class PptxPackageMerger:
                     layout_id.set("id", str(next_numeric_id))
                     used_numeric_ids.add(next_numeric_id)
                     next_numeric_id += 1
-            self.overrides[master_part] = ET.tostring(
+            self.overrides[master_part] = LET.tostring(
                 master_xml, encoding="utf-8", xml_declaration=True
             )
 
@@ -590,6 +782,7 @@ def merge_presentations(input_paths, output_path, deduplicate=False):
         source_slides = []
         slide_targets = {}
         slide_transforms = {}
+        source_transforms = {}
         skipped_slides = []
         for source_index, presentation_path in enumerate(pptx_paths):
             presentation = Presentation(str(presentation_path))
@@ -602,6 +795,7 @@ def merge_presentations(input_paths, output_path, deduplicate=False):
             )
             offset_x = (merged_presentation.slide_width - presentation.slide_width * scale) / 2
             offset_y = (merged_presentation.slide_height - presentation.slide_height * scale) / 2
+            source_transforms[source_index] = (scale, offset_x, offset_y)
             for slide_index, (slide, source_part) in enumerate(
                 zip(presentation.slides, part_names),
                 start=1,
@@ -627,6 +821,10 @@ def merge_presentations(input_paths, output_path, deduplicate=False):
         merger = PptxPackageMerger(output_path)
         merger.source_slide_targets = slide_targets
         merger.slide_transforms = slide_transforms
+        merger.source_transforms = {
+            str(Path(path).resolve()): source_transforms[index]
+            for index, path in enumerate(pptx_paths)
+        }
         with ExitStack() as stack:
             archives = {}
             for path, _, _ in source_slides:

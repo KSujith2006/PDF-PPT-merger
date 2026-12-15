@@ -134,6 +134,11 @@ class UploadSecurityTests(unittest.TestCase):
         authorized.close()
         health.close()
 
+    def test_required_authentication_fails_closed_without_a_password(self):
+        with self.assertRaises(RuntimeError):
+            app_module.validate_auth_configuration(True, "")
+        app_module.validate_auth_configuration(True, "configured-secret")
+
     def test_rejects_encrypted_pdf(self):
         response = self.client.post(
             "/merge",
