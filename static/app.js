@@ -6,6 +6,7 @@ const fileList = document.querySelector('#fileList');
 const clearButton = document.querySelector('#clearButton');
 const reverseButton = document.querySelector('#reverseButton');
 const mergeButton = document.querySelector('#mergeButton');
+const mergeProgress = document.querySelector('#mergeProgress');
 const statusText = document.querySelector('#status');
 const modeButtons = document.querySelectorAll('.mode-button');
 const formatNote = document.querySelector('#formatNote');
@@ -180,7 +181,8 @@ mergeButton.addEventListener('click', async () => {
     formData.append('deduplicate', deduplicateInput.checked ? 'true' : 'false');
     selectedFiles.forEach((file) => formData.append('files', file, file.name));
     mergeButton.disabled = true;
-    setStatus(mergeMode === 'pdf' ? 'Merging PDFs...' : 'Merging presentations...');
+    mergeProgress.hidden = false;
+    setStatus(mergeMode === 'pdf' ? 'Uploading and merging PDFs...' : 'Uploading and merging presentations...');
 
     try {
         const response = await fetch('/merge', { method: 'POST', body: formData });
@@ -215,5 +217,6 @@ mergeButton.addEventListener('click', async () => {
         setStatus(error.message, true);
     } finally {
         mergeButton.disabled = false;
+        mergeProgress.hidden = true;
     }
 });

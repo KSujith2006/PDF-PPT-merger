@@ -139,6 +139,30 @@ class UploadSecurityTests(unittest.TestCase):
             app_module.validate_auth_configuration(True, "")
         app_module.validate_auth_configuration(True, "configured-secret")
 
+    def test_integer_limits_can_be_configured_and_reject_invalid_values(self):
+        with mock.patch.dict(
+            app_module.os.environ,
+            {"SLIDEJOIN_MAX_CONTENT_LENGTH": str(12 * app_module.MIB)},
+        ):
+            self.assertEqual(
+                app_module.positive_int_setting(
+                    "SLIDEJOIN_MAX_CONTENT_LENGTH", 100 * app_module.MIB
+                ),
+                12 * app_module.MIB,
+            )
+        with mock.patch.dict(
+            app_module.os.environ,
+            {"SLIDEJOIN_MAX_MERGES_PER_MINUTE": "0"},
+        ):
+            with self.assertRaises(RuntimeError):
+                app_module.positive_int_setting(
+                    "SLIDEJOIN_MAX_MERGES_PER_MINUTE", 30
+                )
+        self.assertEqual(
+            app.config["MAX_CONTENT_LENGTH"],
+            app_module.MAX_CONTENT_LENGTH,
+        )
+
     def test_rejects_encrypted_pdf(self):
         response = self.client.post(
             "/merge",

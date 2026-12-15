@@ -225,11 +225,35 @@ class PptxPackageMerger:
             self.content_types = ET.fromstring(output_zip.read("[Content_Types].xml"))
             self.presentation = ET.fromstring(output_zip.read("ppt/presentation.xml"))
             self.presentation_rels = ET.fromstring(output_zip.read("ppt/_rels/presentation.xml.rels"))
+            table_styles_relationship = next(
+                (
+                    relationship
+                    for relationship in self.presentation_rels.findall(
+                        f"{{{REL_NS}}}Relationship"
+                    )
+                    if relationship.get("Type", "").endswith("/tableStyles")
+                ),
+                None,
+            )
+            self.table_styles_part = (
+                self._resolve_target(
+                    "ppt/presentation.xml",
+                    table_styles_relationship.get("Target", ""),
+                )
+                if table_styles_relationship is not None
+                else None
+            )
+            self.output_table_styles = (
+                _parse_xml_preserving_prefixes(output_zip.read(self.table_styles_part))
+                if self.table_styles_part in self.output_names
+                else None
+            )
         self.overrides = {}
         self.copied_parts = {}
         self.source_part_maps = {}
         self.source_names = {}
         self.source_types = {}
+        self.source_table_style_remaps = {}
         self.master_parts = set()
         self.shared_part_destinations = {}
         self.part_graph_fingerprints = {}
@@ -244,6 +268,75 @@ class PptxPackageMerger:
             self.source_types[key] = ET.fromstring(archive.read("[Content_Types].xml"))
             self.source_part_maps[key] = {}
         return key
+
+    def _merge_table_styles(self, source_key, archive):
+        if source_key in self.source_table_style_remaps:
+            return
+
+        remaps = {}
+        self.source_table_style_remaps[source_key] = remaps
+        if self.output_table_styles is None:
+            raise ValueError("The output presentation has no table styles part.")
+
+        source_relationships = ET.fromstring(
+            archive.read("ppt/_rels/presentation.xml.rels")
+        )
+        source_relationship = next(
+            (
+                relationship
+                for relationship in source_relationships.findall(
+                    f"{{{REL_NS}}}Relationship"
+                )
+                if relationship.get("Type", "").endswith("/tableStyles")
+            ),
+            None,
+        )
+        if source_relationship is None:
+            return
+
+        source_part = self._resolve_target(
+            "ppt/presentation.xml", source_relationship.get("Target", "")
+        )
+        if source_part not in self.source_names[source_key]:
+            raise ValueError("A presentation is missing its table styles part.")
+        source_table_styles = _parse_xml_preserving_prefixes(
+            archive.read(source_part)
+        )
+
+        style_tag = f"{{{A_NS}}}tblStyle"
+        existing_styles = {
+            style.get("styleId"): style
+            for style in self.output_table_styles.findall(style_tag)
+        }
+        default_style_id = self.output_table_styles.get("def")
+        for source_style in source_table_styles.findall(style_tag):
+            source_style_id = source_style.get("styleId")
+            if not source_style_id:
+                raise ValueError("A table style is missing its identifier.")
+
+            existing_style = existing_styles.get(source_style_id)
+            if existing_style is None and source_style_id != default_style_id:
+                style_id = source_style_id
+            elif (
+                existing_style is not None
+                and LET.tostring(existing_style, method="c14n")
+                == LET.tostring(source_style, method="c14n")
+            ):
+                continue
+            else:
+                style_id = "{" + str(uuid.uuid4()).upper() + "}"
+                remaps[source_style_id] = style_id
+
+            copied_style = LET.fromstring(LET.tostring(source_style))
+            copied_style.set("styleId", style_id)
+            self.output_table_styles.append(copied_style)
+            existing_styles[style_id] = copied_style
+
+        self.overrides[self.table_styles_part] = LET.tostring(
+            self.output_table_styles,
+            encoding="utf-8",
+            xml_declaration=True,
+        )
 
     @staticmethod
     def _rels_name(part_name):
@@ -469,6 +562,7 @@ class PptxPackageMerger:
 
     def add_slide(self, source_path, source_part, destination_part, source_index, archive):
         source_key = self._source_metadata(source_path, archive)
+        self._merge_table_styles(source_key, archive)
         if source_part not in self.source_names[source_key]:
             raise ValueError(f"Missing source slide part: {source_part}")
         self.source_part_maps[source_key][source_part] = destination_part
@@ -495,8 +589,20 @@ class PptxPackageMerger:
                 quote(posixpath.relpath(copied_part, posixpath.dirname(destination_part)), safe="/._-"),
             )
         scale, offset_x, offset_y = self.slide_transforms[(source_index, source_part)]
+        slide_xml = archive.read(source_part)
+        style_remaps = self.source_table_style_remaps[source_key]
+        if style_remaps:
+            slide_root = _parse_xml_preserving_prefixes(slide_xml)
+            for style_id in slide_root.iter(f"{{{A_NS}}}tableStyleId"):
+                if style_id.text in style_remaps:
+                    style_id.text = style_remaps[style_id.text]
+            slide_xml = LET.tostring(
+                slide_root,
+                encoding="utf-8",
+                xml_declaration=True,
+            )
         self.overrides[destination_part] = _scale_xml_part(
-            archive.read(source_part),
+            slide_xml,
             scale,
             offset_x,
             offset_y,

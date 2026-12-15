@@ -110,16 +110,24 @@ class PresentationMergeTests(unittest.TestCase):
         with self.assertRaises(subprocess.TimeoutExpired):
             main._run_conversion_process(
                 [sys.executable, "-c", script, str(child_pid_path)],
-                timeout=2,
+                timeout=5,
             )
 
+        import pywintypes
         import win32api
         import win32con
         import win32event
+        import winerror
 
-        child_handle = win32api.OpenProcess(
-            win32con.SYNCHRONIZE, False, int(child_pid_path.read_text())
-        )
+        child_pid = int(child_pid_path.read_text())
+        try:
+            child_handle = win32api.OpenProcess(
+                win32con.SYNCHRONIZE, False, child_pid
+            )
+        except pywintypes.error as error:
+            if error.args[0] == winerror.ERROR_INVALID_PARAMETER:
+                return
+            raise
         try:
             self.assertEqual(
                 win32event.WaitForSingleObject(child_handle, 2000),
@@ -127,6 +135,88 @@ class PresentationMergeTests(unittest.TestCase):
             )
         finally:
             win32api.CloseHandle(child_handle)
+
+    def test_custom_table_styles_are_merged_and_conflicts_are_remapped(self):
+        style_id = "{098F7AC2-2E76-4C6A-9B72-3EAE7A3F72C1}"
+        colors = ("D00000", "008000")
+        sources = []
+        for index, color in enumerate(colors, start=1):
+            source = self.directory / f"custom-table-{index}.pptx"
+            presentation = Presentation()
+            slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+            slide.shapes.add_table(1, 1, Inches(1), Inches(1), Inches(3), Inches(1))
+            presentation.save(source)
+
+            styles_root = ET.Element(
+                f"{{{main.A_NS}}}tblStyleLst", {"def": style_id}
+            )
+            table_style = ET.SubElement(
+                styles_root,
+                f"{{{main.A_NS}}}tblStyle",
+                {"styleId": style_id, "styleName": f"Custom {index}"},
+            )
+            whole_table = ET.SubElement(table_style, f"{{{main.A_NS}}}wholeTbl")
+            cell_style = ET.SubElement(whole_table, f"{{{main.A_NS}}}tcStyle")
+            fill = ET.SubElement(cell_style, f"{{{main.A_NS}}}fill")
+            solid_fill = ET.SubElement(fill, f"{{{main.A_NS}}}solidFill")
+            ET.SubElement(solid_fill, f"{{{main.A_NS}}}srgbClr", {"val": color})
+
+            rewritten = self.directory / f"custom-table-{index}-rewritten.pptx"
+            with zipfile.ZipFile(source) as source_archive, zipfile.ZipFile(
+                rewritten, "w"
+            ) as target_archive:
+                for entry in source_archive.infolist():
+                    data = source_archive.read(entry.filename)
+                    if entry.filename == "ppt/tableStyles.xml":
+                        data = ET.tostring(
+                            styles_root,
+                            encoding="utf-8",
+                            xml_declaration=True,
+                        )
+                    elif entry.filename == "ppt/slides/slide1.xml":
+                        slide_xml = ET.fromstring(data)
+                        style_id_element = slide_xml.find(
+                            f".//{{{main.A_NS}}}tableStyleId"
+                        )
+                        style_id_element.text = style_id
+                        data = ET.tostring(
+                            slide_xml,
+                            encoding="utf-8",
+                            xml_declaration=True,
+                        )
+                    target_archive.writestr(entry, data)
+            rewritten.replace(source)
+            sources.append(source)
+
+        output = self.directory / "custom-table-styles-merged.pptx"
+        merge_presentations(sources, output)
+        Presentation(output)
+
+        with zipfile.ZipFile(output) as archive:
+            output_styles = ET.fromstring(archive.read("ppt/tableStyles.xml"))
+            styles_by_id = {
+                style.get("styleId"): style
+                for style in output_styles.findall(
+                    f"{{{main.A_NS}}}tblStyle"
+                )
+            }
+            slide_style_ids = [
+                ET.fromstring(archive.read(f"ppt/slides/slide{slide_number}.xml"))
+                .find(f".//{{{main.A_NS}}}tableStyleId")
+                .text
+                for slide_number in (1, 2)
+            ]
+
+        self.assertEqual(len(set(slide_style_ids)), 2)
+        self.assertEqual(
+            [
+                styles_by_id[style_id].find(
+                    f".//{{{main.A_NS}}}srgbClr"
+                ).get("val")
+                for style_id in slide_style_ids
+            ],
+            list(colors),
+        )
 
     def test_speaker_notes_are_preserved_for_repeated_source_decks(self):
         source = self.make_deck(self.directory / "with-notes.pptx", ["Slide"])
@@ -452,7 +542,7 @@ class PresentationMergeTests(unittest.TestCase):
 
         self.assertEqual(title_placeholder_x(output_layout), round(source_x * 0.75))
 
-    def test_table_dimensions_and_chart_text_scale_with_slides(self):
+    def test_table_chart_and_typographic_metrics_scale_with_slides(self):
         first = self.make_deck(self.directory / "standard-table-chart.pptx", ["First"])
         first_presentation = Presentation(first)
         first_presentation.slide_width = Inches(10)
@@ -481,6 +571,13 @@ class PresentationMergeTests(unittest.TestCase):
         chart.has_title = True
         chart.chart_title.text_frame.text = "Chart"
         chart.chart_title.text_frame.paragraphs[0].runs[0].font.size = Pt(20)
+        text_shape = slide.shapes.add_textbox(
+            Inches(1), Inches(6), Inches(5), Inches(1)
+        )
+        text_shape.text_frame.margin_left = Inches(0.2)
+        paragraph = text_shape.text_frame.paragraphs[0]
+        paragraph.line_spacing = Pt(24)
+        paragraph.add_run().text = "Scale metrics"
         second_presentation.save(second)
 
         output = self.directory / "scaled-table-chart.pptx"
@@ -503,6 +600,7 @@ class PresentationMergeTests(unittest.TestCase):
                 posixpath.join("ppt/slides", chart_target)
             )
             chart_xml = ET.fromstring(archive.read(chart_part))
+            slide_xml = ET.fromstring(archive.read("ppt/slides/slide2.xml"))
         self.assertIn(
             "1500",
             {
@@ -511,6 +609,23 @@ class PresentationMergeTests(unittest.TestCase):
                 if element.tag in {f"{{{main.A_NS}}}rPr", f"{{{main.A_NS}}}defRPr"}
             },
         )
+        text_shape_xml = next(
+            shape
+            for shape in slide_xml.findall(
+                f".//{{{main.P_NS}}}sp"
+            )
+            if any(
+                text.text == "Scale metrics"
+                for text in shape.findall(f".//{{{main.A_NS}}}t")
+            )
+        )
+        body_properties = text_shape_xml.find(f".//{{{main.A_NS}}}bodyPr")
+        point_spacing = text_shape_xml.find(f".//{{{main.A_NS}}}spcPts")
+        self.assertEqual(
+            int(body_properties.get("lIns")),
+            round(Inches(0.2) * 0.75),
+        )
+        self.assertEqual(point_spacing.get("val"), "1800")
 
 
 if __name__ == "__main__":

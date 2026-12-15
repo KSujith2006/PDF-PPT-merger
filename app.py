@@ -23,23 +23,62 @@ from main import merge_pdfs, merge_presentations
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 100 * 1024 * 1024
+
+
+def positive_int_setting(name, default):
+    raw_value = os.environ.get(name)
+    if raw_value is None:
+        return default
+    try:
+        value = int(raw_value)
+    except ValueError as error:
+        raise RuntimeError(f"{name} must be a positive integer.") from error
+    if value < 1:
+        raise RuntimeError(f"{name} must be a positive integer.")
+    return value
+
+
+MIB = 1024 * 1024
+MAX_CONTENT_LENGTH = positive_int_setting("SLIDEJOIN_MAX_CONTENT_LENGTH", 100 * MIB)
+app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
 POWERPOINT_EXTENSIONS = {".ppt", ".pptx"}
 PDF_EXTENSIONS = {".pdf"}
-MAX_FILES = 80
-MAX_ARCHIVE_ENTRIES = 10000
-MAX_ARCHIVE_ENTRY_SIZE = 100 * 1024 * 1024
-MAX_XML_ENTRY_SIZE = 25 * 1024 * 1024
-MAX_ARCHIVE_EXPANDED_SIZE = 300 * 1024 * 1024
-MAX_REQUEST_EXPANDED_SIZE = 500 * 1024 * 1024
-MAX_REQUEST_XML_SIZE = 100 * 1024 * 1024
-MAX_PDF_PAGES = 2500
-MAX_REQUEST_PDF_PAGES = 10000
-MAX_MERGES_PER_CLIENT = 5
-MAX_MERGES_PER_MINUTE = 30
-RATE_LIMIT_WINDOW_SECONDS = 60
-MAX_RATE_LIMIT_CLIENTS = 4096
-MAX_DEDUPE_REPORT_ENTRIES = 200
+MAX_FILES = positive_int_setting("SLIDEJOIN_MAX_FILES", 80)
+MAX_ARCHIVE_ENTRIES = positive_int_setting("SLIDEJOIN_MAX_ARCHIVE_ENTRIES", 10000)
+MAX_ARCHIVE_ENTRY_SIZE = positive_int_setting(
+    "SLIDEJOIN_MAX_ARCHIVE_ENTRY_SIZE", 100 * MIB
+)
+MAX_XML_ENTRY_SIZE = positive_int_setting(
+    "SLIDEJOIN_MAX_XML_ENTRY_SIZE", 25 * MIB
+)
+MAX_ARCHIVE_EXPANDED_SIZE = positive_int_setting(
+    "SLIDEJOIN_MAX_ARCHIVE_EXPANDED_SIZE", 300 * MIB
+)
+MAX_REQUEST_EXPANDED_SIZE = positive_int_setting(
+    "SLIDEJOIN_MAX_REQUEST_EXPANDED_SIZE", 500 * MIB
+)
+MAX_REQUEST_XML_SIZE = positive_int_setting(
+    "SLIDEJOIN_MAX_REQUEST_XML_SIZE", 100 * MIB
+)
+MAX_PDF_PAGES = positive_int_setting("SLIDEJOIN_MAX_PDF_PAGES", 2500)
+MAX_REQUEST_PDF_PAGES = positive_int_setting(
+    "SLIDEJOIN_MAX_REQUEST_PDF_PAGES", 10000
+)
+MAX_MERGES_PER_CLIENT = positive_int_setting(
+    "SLIDEJOIN_MAX_MERGES_PER_CLIENT", 5
+)
+MAX_MERGES_PER_MINUTE = positive_int_setting(
+    "SLIDEJOIN_MAX_MERGES_PER_MINUTE", 30
+)
+RATE_LIMIT_WINDOW_SECONDS = positive_int_setting(
+    "SLIDEJOIN_RATE_LIMIT_WINDOW_SECONDS", 60
+)
+MAX_RATE_LIMIT_CLIENTS = positive_int_setting(
+    "SLIDEJOIN_MAX_RATE_LIMIT_CLIENTS", 4096
+)
+MAX_DEDUPE_REPORT_ENTRIES = positive_int_setting(
+    "SLIDEJOIN_MAX_DEDUPE_REPORT_ENTRIES", 200
+)
 AUTH_USERNAME = os.environ.get("SLIDEJOIN_USERNAME", "slidejoin")
 AUTH_PASSWORD = os.environ.get("SLIDEJOIN_PASSWORD", "")
 AUTH_REQUIRED = os.environ.get("SLIDEJOIN_REQUIRE_AUTH", "").lower() == "true"
@@ -137,7 +176,9 @@ def validate_upload(path, extension):
             if reader.is_encrypted:
                 raise ValueError("Encrypted PDFs are not supported.")
             if len(reader.pages) > MAX_PDF_PAGES:
-                raise ValueError("A PDF contains more than the 2,500 page limit.")
+                raise ValueError(
+                    f"A PDF contains more than the {MAX_PDF_PAGES:,} page limit."
+                )
         except ValueError:
             raise
         except Exception as error:
@@ -170,7 +211,10 @@ def validate_upload(path, extension):
                     xml_size += entry.file_size
                 total_size += entry.file_size
                 if total_size > MAX_ARCHIVE_EXPANDED_SIZE:
-                    raise ValueError("A presentation expands beyond the allowed size.")
+                    raise ValueError(
+                        "A presentation expands beyond the "
+                        f"{MAX_ARCHIVE_EXPANDED_SIZE / MIB:g} MB limit."
+                    )
             names = set(archive.namelist())
             if "[Content_Types].xml" not in names or "ppt/presentation.xml" not in names:
                 raise ValueError("A PPTX package is missing required presentation parts.")
@@ -237,11 +281,20 @@ def merge():
             total_pdf_pages += page_count
             total_xml_size += xml_size
             if total_expanded_size > MAX_REQUEST_EXPANDED_SIZE:
-                raise ValueError("The combined expanded file size exceeds the 500 MB limit.")
+                raise ValueError(
+                    "The combined expanded file size exceeds the "
+                    f"{MAX_REQUEST_EXPANDED_SIZE / MIB:g} MB limit."
+                )
             if total_pdf_pages > MAX_REQUEST_PDF_PAGES:
-                raise ValueError("The combined PDF page count exceeds the 10,000 page limit.")
+                raise ValueError(
+                    "The combined PDF page count exceeds the "
+                    f"{MAX_REQUEST_PDF_PAGES:,} page limit."
+                )
             if total_xml_size > MAX_REQUEST_XML_SIZE:
-                raise ValueError("The combined PowerPoint XML size exceeds the 100 MB limit.")
+                raise ValueError(
+                    "The combined PowerPoint XML size exceeds the "
+                    f"{MAX_REQUEST_XML_SIZE / MIB:g} MB limit."
+                )
             logger.info("Accepted upload %s (%s bytes)", safe_original_name or f"input {index + 1}", input_path.stat().st_size)
             input_paths.append(input_path)
 
@@ -297,7 +350,12 @@ def merge():
 
 @app.errorhandler(413)
 def request_too_large(_error):
-    return jsonify(error="The upload exceeds the 100 MB request limit."), 413
+    return jsonify(
+        error=(
+            "The upload exceeds the "
+            f"{MAX_CONTENT_LENGTH / MIB:g} MB request limit."
+        )
+    ), 413
 
 
 if __name__ == "__main__":
