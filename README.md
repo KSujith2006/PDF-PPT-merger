@@ -6,7 +6,7 @@ SlideJoin is a small Flask app for merging PowerPoint presentations and PDFs. It
 
 - Merge `.ppt` and `.pptx` files into a `.pptx` file.
 - Merge PDF files into one PDF.
-- Reorder files by dragging individual items or reverse the full order.
+- Reorder files by dragging individual items on desktop, or reverse the full order.
 - Optionally skip slides with matching content fingerprints. This is off by default because automatic similarity is heuristic and can remove slides that look alike but are intentionally repeated.
 - Copy slide package relationships and dependencies, including source layouts, masters, themes, images, charts, and embedded parts where those dependencies are represented in the presentation package.
 - Convert legacy `.ppt` files using PowerPoint COM on Windows or LibreOffice when installed.
@@ -29,7 +29,7 @@ The local Flask server is single-threaded and runs with debug mode disabled. To 
 python -m unittest discover -s tests -v
 ```
 
-Current tests cover reordered slide relationships, internal slide links, markup-compatibility prefixes, unique master/layout IDs, sharing identical master/layout graphs, custom table-style preservation and conflict remapping, unused-master removal, mixed-size slide scaling including inherited placeholders and grouped/table/chart text metrics, speaker-note retention, Windows converter child-process cleanup, LibreOffice legacy conversion output and shared timeout budgets, deduplication reports, PDF output, malformed PPTX rejection, configurable limits, fail-closed authentication, rate limiting, encrypted PDF rejection, and single-merge concurrency behavior. GitHub Actions runs the suite on Windows and Linux with Python 3.13.
+Current tests cover reordered slide relationships, internal slide links, markup-compatibility prefixes, unique master/layout IDs, sharing identical master/layout graphs, custom table-style preservation and conflict remapping, unused-master removal, mixed-size slide scaling including inherited placeholders and grouped/table/chart text metrics, speaker-note retention, Windows converter child-process cleanup, LibreOffice legacy conversion output and shared timeout budgets, deduplication reports, PDF output, malformed PPTX rejection, configurable limits, fail-closed authentication, rate limiting, encrypted PDF rejection, and single-merge concurrency behavior. GitHub Actions runs the suite on Windows, Linux, and macOS with Python 3.13.
 
 The checked-in `requirements.lock.txt` pins the resolved dependency set for reproducible installs; `requirements.txt` records the supported direct-dependency ranges. Regenerate the cross-platform lock after changing direct dependencies with `uv pip compile --universal --generate-hashes --output-file requirements.lock.txt requirements.txt`.
 
@@ -47,9 +47,10 @@ The browser shows an indeterminate activity bar while uploading and merging; it 
 
 ## Formats and Limitations
 
-- `.ppt` conversion requires PowerPoint or LibreOffice. `.pptx` merging does not require either converter.
+- `.ppt` conversion requires desktop PowerPoint on Windows or LibreOffice on Linux/macOS. `.pptx` merging does not require either converter. The CI suite tests package merging and web functionality on all three operating systems; PowerPoint/LibreOffice-specific conversion needs the corresponding desktop converter installed.
 - The merged output is `.pptx`; it does not preserve VBA macros. Macro-enabled files need a separate, explicit macro-aware workflow and should not be treated as ordinary `.pptx`.
 - PDF merging rejects encrypted or unreadable files.
+- The browser UI is responsive and can be used from a phone without installing a native app. Touch file selection, upload, merge, download, and reversing the sequence use standard browser controls; individually dragging files to reorder them is not supported on touch screens.
 - Speaker notes are retained and their notes-slide relationships are rewritten to the corresponding merged slide.
 - Output page size is based on the first presentation. Other slides are proportionally scaled and centered to fit that canvas without cropping. Slide geometry, inherited layout/master placeholders, table dimensions, chart/group text, font sizes, line spacing, text insets, tabs, and line widths are scaled as well. XML serialization preserves source namespace prefixes used in markup-compatibility attributes.
 - The package merger copies each slide's relationship graph and shares layout/master graphs only when their package content and relationship graph match exactly. Custom table styles are merged, with conflicting style IDs remapped in the corresponding slides. Automated tests cover images, notes, and basic layout/master cases, not every PowerPoint feature. Video/audio playback, SmartArt, OLE/ActiveX, charts with embedded workbooks, comments, and cross-version PowerPoint repair behavior still need a varied real-file test corpus before claiming full fidelity.
