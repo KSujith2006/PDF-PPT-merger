@@ -1,14 +1,20 @@
 """Browser interface for merging PowerPoint and PDF documents."""
 
+from collections import deque
+import hmac
 import logging
+import os
 from pathlib import Path
 import struct
 import tempfile
 import threading
+import time
 import zipfile
+import xml.etree.ElementTree as ET
 
 from flask import Flask, Response, jsonify, render_template, request
 from pypdf import PdfReader
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.utils import secure_filename
 
 from main import merge_pdfs, merge_presentations
@@ -29,8 +35,78 @@ MAX_REQUEST_EXPANDED_SIZE = 500 * 1024 * 1024
 MAX_REQUEST_XML_SIZE = 100 * 1024 * 1024
 MAX_PDF_PAGES = 2500
 MAX_REQUEST_PDF_PAGES = 10000
+MAX_MERGES_PER_CLIENT = 5
+MAX_MERGES_PER_MINUTE = 30
+RATE_LIMIT_WINDOW_SECONDS = 60
+MAX_RATE_LIMIT_CLIENTS = 4096
+MAX_DEDUPE_REPORT_ENTRIES = 200
+AUTH_USERNAME = os.environ.get("SLIDEJOIN_USERNAME", "slidejoin")
+AUTH_PASSWORD = os.environ.get("SLIDEJOIN_PASSWORD", "")
+RATE_LIMIT_LOCK = threading.Lock()
+MERGE_ATTEMPTS = {}
+GLOBAL_MERGE_ATTEMPTS = deque()
 MERGE_LOCK = threading.Lock()
 OLE_SIGNATURE = bytes.fromhex("D0CF11E0A1B11AE1")
+if os.environ.get("TRUST_PROXY_HEADERS", "").lower() == "true":
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
+
+
+def rate_limit_retry_after(client_address):
+    now = time.monotonic()
+    cutoff = now - RATE_LIMIT_WINDOW_SECONDS
+    with RATE_LIMIT_LOCK:
+        while GLOBAL_MERGE_ATTEMPTS and GLOBAL_MERGE_ATTEMPTS[0] <= cutoff:
+            GLOBAL_MERGE_ATTEMPTS.popleft()
+        for address, attempts in list(MERGE_ATTEMPTS.items()):
+            while attempts and attempts[0] <= cutoff:
+                attempts.popleft()
+            if not attempts:
+                del MERGE_ATTEMPTS[address]
+
+        attempts = MERGE_ATTEMPTS.get(client_address, deque())
+        limited_buckets = []
+        if len(attempts) >= MAX_MERGES_PER_CLIENT:
+            limited_buckets.append(attempts)
+        if len(GLOBAL_MERGE_ATTEMPTS) >= MAX_MERGES_PER_MINUTE:
+            limited_buckets.append(GLOBAL_MERGE_ATTEMPTS)
+        if limited_buckets:
+            oldest_attempt = min(bucket[0] for bucket in limited_buckets)
+            return max(1, int(RATE_LIMIT_WINDOW_SECONDS - (now - oldest_attempt)))
+
+        if client_address not in MERGE_ATTEMPTS and len(MERGE_ATTEMPTS) >= MAX_RATE_LIMIT_CLIENTS:
+            oldest_address = min(MERGE_ATTEMPTS, key=lambda address: MERGE_ATTEMPTS[address][0])
+            del MERGE_ATTEMPTS[oldest_address]
+        MERGE_ATTEMPTS.setdefault(client_address, deque()).append(now)
+        GLOBAL_MERGE_ATTEMPTS.append(now)
+    return 0
+
+
+@app.before_request
+def enforce_access_and_rate_limits():
+    if request.endpoint == "health":
+        return None
+
+    if AUTH_PASSWORD:
+        authorization = request.authorization
+        if (
+            authorization is None
+            or not hmac.compare_digest(authorization.username or "", AUTH_USERNAME)
+            or not hmac.compare_digest(authorization.password or "", AUTH_PASSWORD)
+        ):
+            return Response(
+                "Authentication required.",
+                401,
+                headers={"WWW-Authenticate": 'Basic realm="SlideJoin"'},
+                mimetype="text/plain",
+            )
+
+    if request.endpoint == "merge":
+        retry_after = rate_limit_retry_after(request.remote_addr or "unknown")
+        if retry_after:
+            response = jsonify(error="Merge rate limit exceeded. Please retry shortly.")
+            response.headers["Retry-After"] = str(retry_after)
+            return response, 429
+    return None
 
 
 def validate_upload(path, extension):
@@ -72,6 +148,10 @@ def validate_upload(path, extension):
                 if entry.filename.lower().endswith((".xml", ".rels")):
                     if entry.file_size > MAX_XML_ENTRY_SIZE:
                         raise ValueError("A presentation contains an oversized XML package part.")
+                    try:
+                        ET.fromstring(archive.read(entry))
+                    except ET.ParseError as error:
+                        raise ValueError("A presentation contains malformed XML.") from error
                     xml_size += entry.file_size
                 total_size += entry.file_size
                 if total_size > MAX_ARCHIVE_EXPANDED_SIZE:
@@ -158,7 +238,9 @@ def merge():
         else:
             output_path = working_directory / "merged.pptx"
             deduplicate = request.form.get("deduplicate", "false").lower() == "true"
-            merge_presentations(input_paths, output_path, deduplicate=deduplicate)
+            skipped_slides = merge_presentations(
+                input_paths, output_path, deduplicate=deduplicate
+            )
             download_name = "merged.pptx"
             mimetype = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 
@@ -170,10 +252,19 @@ def merge():
             finally:
                 cleanup_request()
 
+        headers = {"Content-Disposition": f'attachment; filename="{download_name}"'}
+        if merge_type == "powerpoint" and deduplicate and skipped_slides:
+            reported_slides = skipped_slides[:MAX_DEDUPE_REPORT_ENTRIES]
+            headers["X-SlideJoin-Skipped-Count"] = str(len(skipped_slides))
+            headers["X-SlideJoin-Skipped-Slides"] = ",".join(
+                f"{file_index}:{slide_index}"
+                for file_index, slide_index in reported_slides
+            )
+
         return Response(
             stream_output(),
             mimetype=mimetype,
-            headers={"Content-Disposition": f'attachment; filename="{download_name}"'},
+            headers=headers,
         )
     except ValueError as error:
         cleanup_request()

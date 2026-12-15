@@ -195,7 +195,22 @@ mergeButton.addEventListener('click', async () => {
         link.download = mergeMode === 'pdf' ? 'merged.pdf' : 'merged.pptx';
         link.click();
         URL.revokeObjectURL(downloadUrl);
-        setStatus(`Done. Your merged ${mergeMode === 'pdf' ? 'PDF' : 'presentation'} is downloading.`);
+        const outputType = mergeMode === 'pdf' ? 'PDF' : 'presentation';
+        const skippedCount = Number(response.headers.get('X-SlideJoin-Skipped-Count') || 0);
+        const skippedHeader = response.headers.get('X-SlideJoin-Skipped-Slides') || '';
+        if (skippedCount > 0) {
+            const skippedSlides = skippedHeader.split(',').filter(Boolean).map((entry) => {
+                const [fileNumber, slideNumber] = entry.split(':').map(Number);
+                const file = selectedFiles[fileNumber - 1];
+                return `${file?.name || `File ${fileNumber}`}, slide ${slideNumber}`;
+            });
+            const unlistedCount = skippedCount - skippedSlides.length;
+            const listed = skippedSlides.length ? `: ${skippedSlides.join('; ')}` : '';
+            const more = unlistedCount > 0 ? `; ${unlistedCount} more not listed` : '';
+            setStatus(`Done. Your merged ${outputType} is downloading. Skipped ${skippedCount} likely duplicate slides${listed}${more}.`);
+        } else {
+            setStatus(`Done. Your merged ${outputType} is downloading.`);
+        }
     } catch (error) {
         setStatus(error.message, true);
     } finally {

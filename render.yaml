@@ -2,6 +2,13 @@ services:
   - type: web
     name: slidejoin
     runtime: docker
-    rootDir: Extra Projects/PDF+PPT merger
     dockerfilePath: ./Dockerfile
     dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: SLIDEJOIN_USERNAME
+        value: slidejoin
+      - key: SLIDEJOIN_PASSWORD
+        generateValue: true
+      - key: TRUST_PROXY_HEADERS
+        value: "true"
